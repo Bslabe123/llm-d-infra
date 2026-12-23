@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "label": "VLLM TPU v7x",
+  "message": "infra-error",
+  "color": "orange"
+}
