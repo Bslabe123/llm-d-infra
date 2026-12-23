@@ -1,0 +1,55 @@
+name: "TMP Demo: Read uBench Status (B3/B4)"
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: tmp-demo-ubench-badges
+  cancel-in-progress: false
+
+jobs:
+  demo:
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - config_id: precise-prefix-cache-pass
+            badge_name: demo-precise-prefix-cache-pass
+            badge_label: VLLM TPU v7x
+            tier: public
+          - config_id: precise-prefix-cache-internal
+            badge_name: demo-precise-prefix-cache-internal
+            badge_label: VLLM TPU
+            tier: redacted_internal
+          - config_id: tiered-prefix-cache-capacity
+            badge_name: demo-tiered-prefix-cache-capacity
+            badge_label: VLLM TPU v7x
+            tier: public
+          - config_id: qwen3-5-benchmark-fail
+            badge_name: demo-qwen3-5-benchmark-fail
+            badge_label: VLLM TPU v7x
+            tier: public
+          - config_id: precise-prefix-cache-stale
+            badge_name: demo-precise-prefix-cache-stale
+            badge_label: VLLM TPU v7x
+            tier: public
+          - config_id: public-missing-provenance
+            badge_name: demo-public-missing-provenance
+            badge_label: VLLM TPU v7x
+            tier: public
+    uses: ./.github/workflows/reusable-read-ubench-status.yaml
+    with:
+      status_repo: Bslabe123/llm-d-infra
+      status_ref: tmp-b3-b4-demo
+      status_prefix: demo-status
+      target: tpu7x
+      config_id: ${{ matrix.config_id }}
+      badge_name: ${{ matrix.badge_name }}
+      badge_label: ${{ matrix.badge_label }}
+      tier: ${{ matrix.tier }}
+      max_age_hours: 36

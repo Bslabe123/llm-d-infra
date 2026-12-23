@@ -1,0 +1,223 @@
+name: Read uBench Status and Update Badge (Public Repo Demo)
+
+on:
+  workflow_call:
+    inputs:
+      status_repo:
+        description: 'Public GitHub repo hosting status JSON (owner/repo)'
+        required: true
+        type: string
+      status_ref:
+        description: 'Branch, tag, or commit SHA in status_repo'
+        required: true
+        type: string
+      status_prefix:
+        description: 'Optional directory prefix before <target>/<config_id>/latest.json'
+        required: false
+        type: string
+        default: ''
+      target:
+        description: 'Lowercase target segment (for example tpu7x)'
+        required: true
+        type: string
+      config_id:
+        description: 'Lowercase benchmark config_id segment'
+        required: true
+        type: string
+      badge_name:
+        description: 'Badge filename (without .json extension)'
+        required: true
+        type: string
+      badge_label:
+        description: 'Short label shown on the badge'
+        required: true
+        type: string
+      tier:
+        description: 'Recipe provenance tier (public or redacted_internal)'
+        required: false
+        type: string
+        default: 'public'
+      max_age_hours:
+        description: 'Maximum allowed age of generated_at before failing closed'
+        required: false
+        type: number
+        default: 36
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      result: ${{ steps.parse.outputs.result }}
+      failure_category: ${{ steps.parse.outputs.failure_category }}
+      badge_label: ${{ steps.parse.outputs.badge_label }}
+    steps:
+      - name: Fetch and validate latest.json
+        id: parse
+        env:
+          STATUS_REPO: ${{ inputs.status_repo }}
+          STATUS_REF: ${{ inputs.status_ref }}
+          STATUS_PREFIX: ${{ inputs.status_prefix }}
+          TARGET: ${{ inputs.target }}
+          CONFIG_ID: ${{ inputs.config_id }}
+          BADGE_NAME: ${{ inputs.badge_name }}
+          BADGE_LABEL: ${{ inputs.badge_label }}
+          TIER: ${{ inputs.tier }}
+          MAX_AGE_HOURS: ${{ inputs.max_age_hours }}
+        run: |
+          set -euo pipefail
+
+          fail_closed() {
+            local cat="$1"
+            local note="$2"
+            local label="$3"
+            {
+              echo "### uBench Status (${CONFIG_ID})"
+              echo "- Result: \`failure\` (category: \`${cat:-none}\`)"
+              echo "- Tier: \`${TIER}\`"
+              echo "- Note: ${note}"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "result=failure" >> "$GITHUB_OUTPUT"
+            echo "failure_category=${cat}" >> "$GITHUB_OUTPUT"
+            echo "badge_label=${label}" >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          # Validate inputs before constructing URLs or passing to upstream badge workflow.
+          [[ "$STATUS_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "Invalid status_repo"; exit 1; }
+          [[ "$STATUS_REF" =~ ^[A-Za-z0-9_./-]+$ && "$STATUS_REF" != *".."* ]] || { echo "Invalid status_ref"; exit 1; }
+          [[ "$STATUS_PREFIX" =~ ^[A-Za-z0-9_./-]*$ && "$STATUS_PREFIX" != *".."* ]] || { echo "Invalid status_prefix"; exit 1; }
+          [[ "$TARGET" =~ ^[a-z0-9][a-z0-9_.-]{0,127}$ && "$TARGET" != *".."* ]] || { echo "Invalid target"; exit 1; }
+          [[ "$CONFIG_ID" =~ ^[a-z0-9][a-z0-9_.-]{0,127}$ && "$CONFIG_ID" != *".."* ]] || { echo "Invalid config_id"; exit 1; }
+          [[ "$BADGE_NAME" =~ ^[a-z0-9][a-z0-9_.-]{0,127}$ && "$BADGE_NAME" != *".."* ]] || { echo "Invalid badge_name"; exit 1; }
+          label_re='^[A-Za-z0-9 _./()+:-]{1,64}$'
+          [[ "$BADGE_LABEL" =~ $label_re ]] || { echo "Invalid badge_label"; exit 1; }
+          [[ "$TIER" == "public" || "$TIER" == "redacted_internal" ]] || { echo "Invalid tier"; exit 1; }
+          [[ "$MAX_AGE_HOURS" =~ ^[0-9]+$ && "$MAX_AGE_HOURS" -gt 0 ]] || { echo "Invalid max_age_hours"; exit 1; }
+
+          effective_label="$BADGE_LABEL"
+          if [[ "$TIER" == "redacted_internal" ]]; then
+            lower_label="${effective_label,,}"
+            if [[ "$lower_label" != *"internal"* && "$lower_label" != *"redacted"* ]]; then
+              effective_label="${effective_label} (internal)"
+            fi
+          fi
+
+          prefix="${STATUS_PREFIX#/}"
+          prefix="${prefix%/}"
+          if [[ -n "$prefix" ]]; then
+            url="https://raw.githubusercontent.com/${STATUS_REPO}/${STATUS_REF}/${prefix}/${TARGET}/${CONFIG_ID}/latest.json"
+          else
+            url="https://raw.githubusercontent.com/${STATUS_REPO}/${STATUS_REF}/${TARGET}/${CONFIG_ID}/latest.json"
+          fi
+          echo "Fetching ${url}"
+
+          http_code=$(curl -sSL --max-time 20 -o status.json -w "%{http_code}" "$url" || echo "000")
+          if [[ "$http_code" != "200" ]]; then
+            fail_closed "infra" "Failed to fetch \`latest.json\` (HTTP ${http_code})." "$effective_label"
+          fi
+
+          if ! jq -e 'type == "object"' status.json >/dev/null 2>&1; then
+            fail_closed "infra" "Status file is not a valid JSON object." "$effective_label"
+          fi
+
+          ver=$(jq -r '.schema_version // ""' status.json)
+          if [[ "$ver" != 1.* ]]; then
+            fail_closed "infra" "Unsupported \`schema_version\`: \`${ver}\`." "$effective_label"
+          fi
+
+          # R5 pointer-only check: scores must stay an empty object.
+          if ! jq -e '(.scores | type == "object") and ((.scores | length) == 0)' status.json >/dev/null 2>&1; then
+            fail_closed "validation" "Rejected non-empty \`scores\` field (pointer-only contract)." "$effective_label"
+          fi
+
+          status=$(jq -r '.overall_status // ""' status.json)
+          cat=$(jq -r '.failure_category // ""' status.json)
+          if [[ -n "$cat" && ! "$cat" =~ ^(prepare|prereqs|infra|capacity|guide|benchmark|validation)$ ]]; then
+            cat="infra"
+          fi
+          run_id=$(jq -r '.run_id // "unknown"' status.json)
+          gen=$(jq -r '.generated_at // ""' status.json)
+          exp=$(jq -r '.expires_at // ""' status.json)
+          hw=$(jq -r '.hardware_family // "redacted"' status.json)
+          rev=$(jq -r '.tested_revision // ""' status.json)
+          digest=$(jq -r '.image_digest // ""' status.json)
+          pinned=$(jq -r 'if .is_pinned_snapshot == null then "unknown" else (.is_pinned_snapshot | tostring) end' status.json)
+
+          if ! gen_epoch=$(date -u -d "$gen" +%s 2>/dev/null); then
+            fail_closed "infra" "Missing or invalid \`generated_at\` timestamp." "$effective_label"
+          fi
+          now=$(date -u +%s)
+          age=$(( now - gen_epoch ))
+          if (( age < 0 )); then
+            age=0
+          fi
+
+          expired=0
+          if [[ -n "$exp" ]]; then
+            if exp_epoch=$(date -u -d "$exp" +%s 2>/dev/null); then
+              if (( now > exp_epoch )); then
+                expired=1
+              fi
+            else
+              expired=1
+            fi
+          fi
+
+          note=""
+          if (( expired == 1 || age > MAX_AGE_HOURS * 3600 )); then
+            # reusable-update-badge.yaml has no stale input yet.
+            result="failure"
+            cat="infra"
+            note="STALE or expired record (age $((age / 3600))h > ${MAX_AGE_HOURS}h limit)."
+          elif [[ "$TIER" == "public" && ( "$status" == "PASS" || "$status" == "FAIL" ) ]]; then
+            # R3 fail-closed check against fields currently in PublicEvalSummary v1.1.
+            # Additional R3 fields (server/router digests, inference_perf_version,
+            # router_source, effective_config_sha256) will be checked once added.
+            if [[ ! "$rev" =~ ^[0-9a-f]{40}$ || ! "$digest" =~ ^sha256:[0-9a-f]{64}$ || "$hw" == "redacted" ]]; then
+              result="failure"
+              cat="validation"
+              note="Missing required public-tier provenance (tested_revision, image_digest, or GA hardware_family)."
+            fi
+          fi
+
+          if [[ -z "${result:-}" ]]; then
+            case "$status" in
+              PASS) result="success"; cat="" ;;
+              CANCELLED) result="cancelled"; cat="" ;;
+              FAIL|ERROR) result="failure" ;;
+              *) result="failure"; cat="infra"; note="Non-terminal or unrecognized status \`${status}\`." ;;
+            esac
+          fi
+
+          {
+            echo "### uBench Status (${CONFIG_ID})"
+            echo "- Source: \`${STATUS_REPO}@${STATUS_REF}\`"
+            echo "- Run ID: \`${run_id}\`"
+            echo "- Raw status: \`${status}\` -> badge result: \`${result}\` (category: \`${cat:-none}\`)"
+            echo "- Tier: \`${TIER}\`$( [[ "$TIER" == "redacted_internal" ]] && echo " (internal or redacted run)" || true )"
+            echo "- Hardware: \`${hw}\`"
+            echo "- Generated at: \`${gen}\` (age: $((age / 3600))h)"
+            echo "- Tested revision: \`${rev:-redacted}\` (pinned snapshot: \`${pinned}\`)"
+            echo "- Image digest: \`${digest:-redacted}\`"
+            if [[ -n "$note" ]]; then
+              echo "- Note: ${note}"
+            fi
+            jq -r '.public_links[]? | select((.url | type == "string") and (.url | startswith("https://")) and (.label | type == "string")) | "- [\(.label)](\(.url))"' status.json
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "result=${result}" >> "$GITHUB_OUTPUT"
+          echo "failure_category=${cat}" >> "$GITHUB_OUTPUT"
+          echo "badge_label=${effective_label}" >> "$GITHUB_OUTPUT"
+
+  update-badge:
+    needs: read
+    permissions:
+      contents: write
+      actions: read
+    uses: llm-d/llm-d-infra/.github/workflows/reusable-update-badge.yaml@main
+    with:
+      badge_name: ${{ inputs.badge_name }}
+      badge_label: ${{ needs.read.outputs.badge_label }}
+      result: ${{ needs.read.outputs.result }}
+      failure_category: ${{ needs.read.outputs.failure_category }}
